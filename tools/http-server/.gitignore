@@ -1,0 +1,6 @@
+.agent.log
+.httpd.log
+.httpd.pid
+payload/cmd.txt
+__pycache__/
+*.pyc

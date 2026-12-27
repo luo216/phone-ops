@@ -1,0 +1,413 @@
+#!/system/bin/sh
+# usbctl - control the usb-gadget KernelSU module extras.
+# Run as root:  su -c '/data/adb/modules/usb-gadget/bin/usbctl <cmd>'
+set -u
+
+MODDIR=$(readlink -f "${0%/*}/.." 2>/dev/null)
+[ -n "${MODDIR:-}" ] || MODDIR=${0%/*}/..
+STATE=${USB_GADGET_STATE:-/data/adb/usb-gadget}
+CONFIG=$STATE/config
+FUNCS=/config/usb_gadget/g1/functions
+CFGDIR=/config/usb_gadget/g1/configs/b.1
+UDC_FILE=/config/usb_gadget/g1/UDC
+HIDCTL=$MODDIR/bin/hidctl.py
+PY=${PYTHON:-/data/data/com.termux/files/usr/bin/python3}
+
+mkdir -p "$STATE"
+
+usage() {
+  cat <<'EOF'
+usbctl - USB gadget extras (HID keyboard / CDC-ACM serial / mass-storage)
+
+  status                       show HAL, links, config, devices
+  hid on|off                   attach/detach HID keyboard (rebinds USB)
+  acm on|off                   attach/detach CDC-ACM serial (rebinds USB)
+  storage on|off               attach/detach mass storage (rebinds USB)
+  tether on|off|status         USB tethering (ncm) via framework, same as Settings toggle
+  image <path>                 set mass-storage image file
+  media insert <path>          set image + storage on + apply
+  media eject                  storage off + apply
+  media state                  image info
+  apply | reset                re-run framework USB gadget reset and wait
+  config k=v [k=v ...]         set config keys without rebinding (hid/acm/storage/storage_ro/storage_image)
+  acm send <text>              write to serial (end with \n; escape \$ inside su -c '...')
+  acm tail <seconds>           read host output for N seconds
+  acm dev                      print ttyGS device node
+  hid type <text>              type text on the host (US layout)
+  hid key <combo>              press combo, e.g. WIN+r / ALT+F2 / NUMLOCK / ENTER
+  hid alttext <text>           Alt+numpad ASCII (needs NumLock ON on host)
+  hid probe                    check host is polling the keyboard
+  log [n]                      tail module log (default 30 lines)
+EOF
+}
+
+get_cfg() {
+  [ -f "$CONFIG" ] || { echo "${2:-0}"; return; }
+  v=$(grep "^$1=" "$CONFIG" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  if [ -n "$v" ]; then echo "$v"; else echo "${2:-0}"; fi
+}
+
+save_config() (
+  for kv in "$@"; do
+    case "$kv" in
+      hid=[01]|acm=[01]|storage=[01]|storage_ro=[01]|storage_image=?*) ;;
+      *) echo "usbctl: invalid config: $kv" >&2; exit 2 ;;
+    esac
+    case "$kv" in *'
+'*) echo 'usbctl: multiline value' >&2; exit 2 ;; esac
+  done
+
+  tmp=$(mktemp "$CONFIG.tmp.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  input=$CONFIG
+  if [ -d "$CONFIG" ]; then exit 1; fi
+  if [ ! -e "$CONFIG" ]; then
+    input=/dev/null
+    set -- hid=0 acm=0 storage=0 storage_ro=1 "storage_image=$STATE/storage.img" "$@"
+  fi
+  awk '
+    BEGIN {
+      for (i = 2; i < ARGC; i++) {
+        k = substr(ARGV[i], 1, index(ARGV[i], "=") - 1)
+        if (!(k in updates)) keys[++n] = k
+        updates[k] = ARGV[i]
+      }
+      ARGC = 2
+    }
+    !(substr($0, 1, index($0, "=") - 1) in updates) { print }
+    END { for (i = 1; i <= n; i++) print updates[keys[i]] }
+  ' "$input" "$@" > "$tmp" || exit 1
+  chmod 644 "$tmp" && mv -f "$tmp" "$CONFIG" || exit 1
+  trap - EXIT
+)
+
+set_cfg() { save_config "$1=$2" || exit $?; }
+
+linked_slot_of() {
+  fname=$1
+  for f in "$CFGDIR"/function*; do
+    [ -L "$f" ] || continue
+    tgt=$(readlink "$f" 2>/dev/null)
+    [ "${tgt##*/}" = "$fname" ] && { echo "${f##*function}"; return 0; }
+  done
+  return 1
+}
+
+is_linked() { linked_slot_of "$1" >/dev/null 2>&1; }
+
+udc_state() {
+  u=$(cat "$UDC_FILE" 2>/dev/null)
+  if [ -z "$u" ] || [ "$u" = "none" ]; then echo none; else echo "$u"; fi
+}
+
+print_links() {
+  n=0
+  for f in "$CFGDIR"/function*; do
+    [ -L "$f" ] || continue
+    printf '  %-10s -> %s\n' "${f##*/}" "$(basename "$(readlink "$f")")"
+    n=$((n + 1))
+  done
+  [ "$n" -eq 0 ] && echo "  (none)"
+}
+
+cmd_status() {
+  echo "udc: $(udc_state)"
+  hal_pid=$(pidof android.hardware.usb.gadget-service 2>/dev/null | awk '{print $1}')
+  if [ -n "$hal_pid" ]; then
+    if grep -q libgadgetshim "/proc/$hal_pid/maps" 2>/dev/null; then
+      echo "hal: pid=$hal_pid shim=yes"
+    else
+      echo "hal: pid=$hal_pid shim=no (stock HAL)"
+    fi
+  else
+    echo "hal: not running"
+  fi
+  echo "config: hid=$(get_cfg hid) acm=$(get_cfg acm) storage=$(get_cfg storage) storage_ro=$(get_cfg storage_ro)"
+  echo "image: $(get_cfg storage_image "$STATE/storage.img")"
+  echo "links:"
+  print_links
+  if [ -c /dev/hidg0 ]; then echo "hidg: /dev/hidg0 ok"; else echo "hidg: /dev/hidg0 absent"; fi
+  if [ -f "$STATE/acm_dev" ]; then
+    d=$(cat "$STATE/acm_dev")
+    if [ -c "$d" ]; then echo "acm: $d ok"; else echo "acm: $d listed but missing"; fi
+  else
+    echo "acm: no ttyGS node"
+  fi
+}
+
+storage_matches() {
+  lun=$FUNCS/mass_storage.0/lun.0
+  actual=$(cat "$lun/file" 2>/dev/null) || return 1
+  mode=$(cat "$lun/ro" 2>/dev/null) || return 1
+  expected=$(get_cfg storage_image "$STATE/storage.img")
+  [ "$mode" = "$(get_cfg storage_ro 1)" ] &&
+    { [ "$actual" = "$expected" ] || [ "$actual" -ef "$expected" ]; }
+}
+
+wait_apply() {
+  i=0
+  while [ "$i" -lt 20 ]; do
+    sleep 0.5
+    ok=1
+    for pair in hid:hid.usb0 acm:acm.GS0 storage:mass_storage.0; do
+      key=${pair%%:*}; fn=${pair#*:}
+      want=$(get_cfg "$key" 0)
+      if is_linked "$fn"; then have=1; else have=0; fi
+      if [ "$want" = "1" ] && [ "$have" = 0 ]; then
+        # storage without image is skipped on purpose
+        if [ "$key" = storage ] && [ ! -f "$(get_cfg storage_image "$STATE/storage.img")" ]; then
+          continue
+        fi
+        ok=0
+      fi
+      if [ "$key" = storage ] && [ "$want" = 1 ] && [ "$have" = 1 ]; then
+        storage_matches || ok=0
+      fi
+      if [ "$want" != "1" ] && [ "$have" = 1 ]; then ok=0; fi
+    done
+    if [ "$ok" = 1 ] && [ "$(udc_state)" != none ]; then
+      echo "applied (${i}x0.5s)"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  echo "timeout waiting for binding; see: $MODDIR/bin/usbctl log"
+  return 1
+}
+
+cmd_apply() {
+  load_android_env
+  had_tether=0
+  is_linked_ncm && had_tether=1
+  rc=0
+  if svc usb resetUsbGadget >/dev/null; then
+    wait_apply || rc=$?
+  else
+    echo "usbctl: USB reset failed" >&2
+    rc=1
+  fi
+  # resetUsbGadget drops back to framework default functions (adb), so
+  # re-enable tethering if it was on before.
+  if [ "$had_tether" = 1 ]; then
+    if ! svc usb setFunctions ncm >/dev/null || ! wait_tether 1 >/dev/null; then
+      echo "usbctl: failed to restore tethering" >&2
+      rc=1
+    fi
+  fi
+  return $rc
+}
+
+need_arg() { [ -n "${1:-}" ] || { echo "usbctl: missing argument" >&2; usage >&2; exit 2; }; }
+
+cmd_config() {
+  [ $# -gt 0 ] || { echo "usbctl: config needs key=value" >&2; exit 2; }
+  save_config "$@" || exit $?
+  echo "config updated"
+}
+
+cmd_hid() {
+  need_arg "${1:-}"
+  case "$1" in
+    on|off)
+      set_cfg hid "$([ "$1" = on ] && echo 1 || echo 0)"
+      cmd_apply
+      ;;
+    type)
+      need_arg "${2:-}"
+      "$PY" "$HIDCTL" type "$2"
+      ;;
+    key)
+      need_arg "${2:-}"
+      "$PY" "$HIDCTL" key "$2"
+      ;;
+    alttext)
+      need_arg "${2:-}"
+      "$PY" "$HIDCTL" alttext "$2"
+      ;;
+    probe)
+      "$PY" "$HIDCTL" probe 2
+      ;;
+    *) echo "usbctl: unknown hid subcommand: $1" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+acm_wait_dev() {
+  # ttyGS can be briefly re-created around a gadget rebind; wait up to 2s.
+  n=0
+  while [ "$n" -lt 10 ]; do
+    ACMD=""
+    [ -f "$STATE/acm_dev" ] && ACMD=$(cat "$STATE/acm_dev" 2>/dev/null)
+    if [ -z "$ACMD" ] || [ ! -c "$ACMD" ]; then
+      port=$(cat "$FUNCS/acm.GS0/port_num" 2>/dev/null)
+      [ -n "$port" ] && ACMD=/dev/ttyGS$port
+    fi
+    [ -n "$ACMD" ] && [ -c "$ACMD" ] && return 0
+    n=$((n + 1))
+    sleep 0.2
+  done
+  echo "acm: no ttyGS device (is acm on?)" >&2
+  return 1
+}
+
+cmd_acm() {
+  need_arg "${1:-}"
+  case "$1" in
+    on|off)
+      set_cfg acm "$([ "$1" = on ] && echo 1 || echo 0)"
+      cmd_apply
+      ;;
+    dev)
+      acm_wait_dev || exit 1
+      echo "$ACMD"
+      ;;
+    send)
+      need_arg "${2:-}"
+      acm_wait_dev || exit 1
+      stty -F "$ACMD" raw -echo 2>/dev/null || stty -f "$ACMD" raw -echo 2>/dev/null
+      printf '%s' "$2" > "$ACMD"
+      sleep 1
+      ;;
+    tail)
+      need_arg "${2:-}"
+      acm_wait_dev || exit 1
+      stty -F "$ACMD" raw -echo 2>/dev/null || stty -f "$ACMD" raw -echo 2>/dev/null
+      timeout "${2:-3}" cat "$ACMD" || true
+      ;;
+    *) echo "usbctl: unknown acm subcommand: $1" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+# The kernel file-storage thread (u:r:kernel) can only read a few file
+# types; files pushed via adb are shell_data_file/adb_data_file and fail
+# with avc denials. media_rw_data_file is one it may read/write.
+label_image() {
+  chcon u:object_r:media_rw_data_file:s0 "$1" 2>/dev/null || true
+}
+
+is_linked_ncm() {
+  for f in "$CFGDIR"/function*; do
+    [ -L "$f" ] || continue
+    case "$(readlink "$f" 2>/dev/null)" in */ncm.*) return 0 ;; esac
+  done
+  return 1
+}
+
+wait_tether() {
+  i=0
+  while [ "$i" -lt 24 ]; do
+    sleep 0.5
+    if [ "$1" = 1 ]; then
+      is_linked_ncm && { echo "tether: on"; return 0; }
+    else
+      is_linked_ncm || { echo "tether: off"; return 0; }
+    fi
+    i=$((i + 1))
+  done
+  echo "tether: timeout waiting for ncm link (see: $MODDIR/bin/usbctl log)"
+  return 1
+}
+
+# `svc` runs app_process (ART), which silently does nothing when the Android
+# environment (BOOTCLASSPATH etc.) is missing. adb sessions have it, ssh
+# sessions don't, so borrow it from system_server/zygote.
+load_android_env() {
+  p=$(pidof system_server 2>/dev/null | awk '{print $1}')
+  [ -n "$p" ] || p=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+  [ -n "$p" ] && [ -r "/proc/$p/environ" ] || return 0
+  envtxt=$(tr '\0' '\n' 2>/dev/null < "/proc/$p/environ")
+  for k in ANDROID_ROOT ANDROID_DATA ANDROID_ART_ROOT ANDROID_I18N_ROOT \
+           ANDROID_TZDATA_ROOT BOOTCLASSPATH DEX2OATBOOTCLASSPATH; do
+    v=$(printf '%s\n' "$envtxt" | grep "^$k=" | head -n 1 | cut -d= -f2-)
+    [ -n "$v" ] && export "$k=$v"
+  done
+}
+
+cmd_tether() {
+  need_arg "${1:-}"
+  load_android_env
+  case "$1" in
+    on)
+      svc usb setFunctions ncm >/dev/null 2>&1
+      wait_tether 1
+      ;;
+    off)
+      svc usb setFunctions "" >/dev/null 2>&1
+      wait_tether 0
+      ;;
+    status)
+      # svc prints getFunctions to stderr
+      echo "functions: $(/system/bin/svc usb getFunctions 2>&1 1>/dev/null)"
+      if is_linked_ncm; then echo "ncm: linked"; else echo "ncm: not linked"; fi
+      ip -br addr show ncm0 2>/dev/null || true
+      ;;
+    *) echo "usbctl: unknown tether subcommand: $1" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+cmd_media() {
+  need_arg "${1:-}"
+  case "$1" in
+    insert)
+      need_arg "${2:-}"
+      [ -f "$2" ] || { echo "usbctl: no such image: $2" >&2; exit 1; }
+      label_image "$2"
+      save_config "storage_image=$2" storage=1 || exit $?
+      cmd_apply
+      ;;
+    eject)
+      set_cfg storage 0
+      cmd_apply
+      ;;
+    state)
+      img=$(get_cfg storage_image "$STATE/storage.img")
+      if [ -f "$img" ]; then echo "image=$img ($(wc -c < "$img") bytes)"; else echo "image=$img (missing)"; fi
+      echo "storage=$(get_cfg storage) ro=$(get_cfg storage_ro)"
+      slot=$(linked_slot_of mass_storage.0)
+      if [ -n "$slot" ]; then echo "linked at function$slot"; else echo "not linked"; fi
+      ;;
+    *) echo "usbctl: unknown media subcommand: $1" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+cmd_storage() {
+  need_arg "${1:-}"
+  case "$1" in
+    on|off)
+      set_cfg storage "$([ "$1" = on ] && echo 1 || echo 0)"
+      cmd_apply
+      ;;
+    ro|rw)
+      set_cfg storage_ro "$([ "$1" = ro ] && echo 1 || echo 0)"
+      cmd_apply
+      ;;
+    *) echo "usbctl: unknown storage subcommand: $1" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+cmd_log() {
+  n=${1:-30}
+  [ -f "$STATE/log" ] || { echo "(no log yet at $STATE/log)"; return 0; }
+  tail -n "$n" "$STATE/log"
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  status) cmd_status ;;
+  hid) cmd_hid "$@" ;;
+  acm) cmd_acm "$@" ;;
+  storage) cmd_storage "$@" ;;
+  media) cmd_media "$@" ;;
+  tether) cmd_tether "$@" ;;
+  image)
+    need_arg "${1:-}"
+    [ -f "$1" ] && label_image "$1"
+    set_cfg storage_image "$1"
+    echo "storage_image=$1"
+    ;;
+  apply|reset) cmd_apply ;;
+  config) cmd_config "$@" ;;
+  log) cmd_log "$@" ;;
+  ''|-h|--help|help) usage ;;
+  *) echo "usbctl: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

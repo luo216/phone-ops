@@ -1,0 +1,6 @@
+*.so
+__pycache__/
+*.pyc
+*.img
+tools/usbops.img
+tools/key.pub

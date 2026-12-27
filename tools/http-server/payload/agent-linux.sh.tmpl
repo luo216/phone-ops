@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# ops toolkit - Linux 轮询 agent（HTTP 通道客户端，协议同 agent.ps1）
+# 由 /lagent 按请求 Host 头渲染，IP/端口随连接自动适配。
+URL="http://__PHONE_IP__:__PHONE_PORT__"
+last=""
+while :; do
+  cmd=$(curl -s --max-time 5 "$URL/cmd.txt" 2>/dev/null)
+  if [ -n "$cmd" ] && [ "$cmd" != "$last" ]; then
+    last="$cmd"
+    t0=$(date +%s%N)
+    out=$(bash -c "$cmd" 2>&1)
+    t1=$(date +%s%N)
+    ms=$(( (t1 - t0) / 1000000 ))
+    {
+      echo "[start] $cmd"
+      printf '%s\n' "$out"
+      printf '[%d.%03ds]\n' $((ms / 1000)) $((ms % 1000))
+    } | curl -s --max-time 10 -G "$URL/cgi-bin/log" --data-urlencode "d@-" >/dev/null 2>&1
+    curl -s --max-time 5 "$URL/cgi-bin/ack" >/dev/null 2>&1
+  fi
+  sleep 2
+done

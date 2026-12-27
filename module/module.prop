@@ -1,0 +1,6 @@
+id=usb-gadget
+name=USB Gadget Extras
+version=v0.1.0
+versionCode=1
+author=luo216
+description=Runs the stock USB gadget HAL with a shim that re-links HID keyboard / CDC-ACM / mass storage extras on every bind, so Android USB tethering keeps working.
